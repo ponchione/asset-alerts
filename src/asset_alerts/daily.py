@@ -2,7 +2,7 @@
 
 import json
 import logging
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from asset_alerts.briefing import build_briefing
@@ -15,6 +15,18 @@ def scheduled_for(day: date, time_text: str, timezone_name: str) -> datetime:
     """Use the first repeated time; a nonexistent spring time shifts forward."""
     local = datetime.combine(day, time.fromisoformat(time_text), ZoneInfo(timezone_name))
     return local.astimezone(UTC)
+
+
+def next_scheduled_after(now: datetime, time_text: str, timezone_name: str) -> datetime:
+    """Return the next scheduled briefing UTC datetime strictly after `now`."""
+    if now.utcoffset() is None:
+        raise ValueError("Timestamps must include a timezone.")
+    now_utc = now.astimezone(UTC)
+    local_day = now_utc.astimezone(ZoneInfo(timezone_name)).date()
+    today_due = scheduled_for(local_day, time_text, timezone_name)
+    if today_due > now_utc:
+        return today_due
+    return scheduled_for(local_day + timedelta(days=1), time_text, timezone_name)
 
 
 class DailyBriefing:

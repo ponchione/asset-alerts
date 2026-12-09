@@ -1,9 +1,10 @@
 # Price history, daily briefings, charts, and migration
 
-Originally agreed September 29, 2026; implementation status updated October 3,
-2026. Price history, manual backups, and daily briefings with charts are now
-implemented. Standalone chart commands and automatic backup retention remain
-upcoming work.
+Originally agreed September 29, 2026; implementation status updated December 9,
+2026. Price history, portable and rotating backups, daily briefings, standalone
+`/chart` commands (single-asset, normalized comparison, and Gold/Silver ratio),
+recurring & percentage-move alerts, alert editing/autocomplete, and triggered
+alert charts are now implemented.
 
 ## Decisions
 
@@ -120,42 +121,24 @@ runs outside the event loop. The bot needs **Attach Files** in the configured
 channel for images and falls back to text when that permission is missing.
 Owner, server, and channel restrictions apply to the preview command.
 
-## 4. Standalone charts in Discord — upcoming
+## 4. Standalone charts in Discord — implemented
 
-Proposed command, not available yet:
+Available commands:
 
 ```text
 /chart asset:gold period:7d
+/chart asset:compare period:30d
+/chart asset:gold-silver period:all
 ```
 
-Start with gold, silver, and bitcoin; offer `24h`, `7d`, and `30d` periods. Read
-observations from SQLite, render a PNG locally with a free plotting library such
-as Matplotlib, and attach it to the command response. Render outside the bot's
-event loop so chart generation does not block commands or monitoring. Defer the
-Discord response while the image is being generated.
-
-Use a readable dark theme, explicit USD/unit labels, a clearly labeled timezone,
-and the actual time range available. Use the desktop's local timezone for static
-chart labels; unlike Discord timestamp text, image labels cannot adapt to each
-reader's timezone. Display active threshold rules as labeled horizontal lines.
-
-Show gaps for missing observations rather than drawing an uninterrupted line
-through an outage. If less history exists than requested, label the available
-coverage. If too few points exist for a useful chart, explain that collection is
-still warming up. Do not fabricate data or present sampled five-minute prices as
-full market OHLC candles.
-
-Briefing uploads already require **Attach Files** in the private channel.
-Add **Embed Links** only if a future implementation uses embeds. Preserve
-owner, server, and channel restrictions; chart replies should remain private to
-the command user unless public posting is explicitly selected later.
-
-Completion criteria:
-
-- Charts work from locally collected data with no historical API subscription.
-- Sparse history, stale data, and gaps are visible and clearly explained.
-- Image generation leaves price checks and other commands responsive.
-- Charts display correctly in Discord on desktop and mobile.
+Supports `gold`, `silver`, `bitcoin`, `compare` (normalized % return), and `gold-silver`
+(XAU/XAG ratio) over `24h`, `7d`, `30d`, and `all` periods, private by default (or optional
+`public:true`). Reads observations from SQLite, renders a dark-theme PNG locally with
+Matplotlib off the event loop (`asyncio.to_thread`), defers the Discord response, marks
+high/low points and nearby active alerts (keeping distant targets off-scale so the price
+curve stays readable), breaks lines across gaps without fabricating prices, labels partial
+coverage and warmup states, and degrades cleanly to text when **Attach Files** is missing.
+Also available locally via `uv run asset-alerts chart`.
 
 ## Moving from the laptop to the main PC
 
@@ -199,7 +182,6 @@ before copying the database and its companion files together.
 
 ## Deferred ideas
 
-Standalone `/chart` commands, automated backup schedules and retention, spreads
-and asset ratios, normalized performance comparisons, percentage-change alerts,
-recurring alerts, and charts attached to triggered notifications remain future
-work. Paid data and paid backfills remain outside the project plan.
+Off-machine backup sync, dealer premiums / exchange-specific execution feeds,
+and custom watchlist assets beyond gold, silver, and bitcoin remain future work.
+Paid data and paid backfills remain outside the project plan.

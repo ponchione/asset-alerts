@@ -4,10 +4,11 @@ A personal Discord bot for gold, silver, and bitcoin prices. Runs locally on
 Linux and sends alerts to one private channel. Only your Discord account
 can use its commands, and only in that channel.
 
-The bot collects local price history and can send a daily market briefing with
-charts, price changes, and nearby alert targets. It also supports portable SQLite
-backups. The [next-step plan](docs/plan.md) records completed work, future chart
-commands, and migration instructions.
+The bot collects local price history, renders on-demand dark-theme charts, sends a daily
+market briefing with ratios and alert targets, supports one-time, recurring, and
+percentage-move alerts, and provides verified portable SQLite backups with optional
+automatic rotation. The [plan](docs/plan.md) records design decisions, completed features,
+and migration instructions.
 
 ## First setup
 
@@ -52,32 +53,41 @@ the local `prices` command or core tests.
 
 | Command | Purpose |
 | --- | --- |
-| `/prices` | Latest valid quotes from the monitor, with timestamps and stale labels |
-| `/briefing` | Private preview of prices, changes, nearest alerts, and seven-day charts |
-| `/status` | Check times, feed errors, history coverage, briefing schedule, and pending deliveries |
+| `/prices` | Latest valid quotes, 24h/7d changes, 24h ranges, nearest alerts, and Gold/Silver & BTC/Gold ratios |
+| `/chart asset:gold period:7d` | Dark-theme chart for `gold`, `silver`, `bitcoin`, `compare` (% return), or `gold-silver` ratio over `24h`, `7d`, `30d`, or `all` (private by default, or `public:true`) |
+| `/briefing` | Private preview of prices, 24h/7d/30d changes, ratios, nearest alerts, and seven-day charts |
+| `/status` | Check times, next briefing time, auto-backup state, DB size, history coverage, and pending deliveries |
 | `/test-alert` | Send a test message mentioning you in the configured channel |
-| `/alert add asset:gold direction:below price:3000` | Create a one-time USD threshold |
-| `/alert list page:1` | List rules and delivery state, 10 per page |
-| `/alert pause id:1` | Pause an active rule |
-| `/alert resume id:1` | Resume a paused rule |
-| `/alert remove id:1` | Remove a rule and cancel its unsent notification |
+| `/alert add asset:gold direction:below price:$3,000` | Create a USD threshold alert (accepts `$` and commas; optional `repeat`, `cooldown_hours`, `note`) |
+| `/alert move asset:bitcoin direction:either percent:5% window:24h` | Alert on a percentage move (`1h`, `24h`, or `7d`) from observed history, with cooldown |
+| `/alert list [state] [asset] [page]` | Filterable list of rules with live distance from current price, 10 per page |
+| `/alert edit id:1 [price] [note] [clear_note] [repeat] [cooldown_hours]` | Update an active or paused alert without recreating it |
+| `/alert pause id:1` | Pause an active rule (with autocomplete) |
+| `/alert resume id:1` | Resume a paused rule (with autocomplete) |
+| `/alert remove id:1` | Remove a rule and cancel its unsent notification (with autocomplete) |
+| `/alert clear` | Remove already-triggered alerts whose notifications have been sent |
 
-`asset` offers gold, silver, and bitcoin; `direction` offers above and below.
-Command responses are visible only to you. Alerts are ordinary channel messages
-that mention your configured user. A notification already being sent may finish
-before a remove command takes effect.
+`asset` offers gold, silver, and bitcoin (and `compare` / `gold-silver` for `/chart`);
+`direction` offers above and below for price alerts, or up, down, and either for move alerts.
+Command responses are visible only to you (unless `public:true` is chosen on `/chart`).
+Alerts are ordinary channel messages that mention your configured user and include a compact
+PNG chart when **Attach Files** is granted and local history is available. Autocomplete on
+alert IDs enforces the same owner, guild, and channel checks as commands. A notification
+already being sent may finish before a remove command takes effect.
 
-`/prices` displays each asset in its own spaced block, with a bold name and price
-and a smaller update line. Stale quotes carry a separate warning.
+`/prices` displays each asset in its own spaced block, with bold prices, 24h/7d changes,
+24h range, nearest alert distance, a smaller update line, and a compact ratios block
+(`Gold / Silver` and `BTC / Gold`). Stale quotes carry a separate warning.
 Discord timestamps display a readable date and time in your timezone, together
 with a live relative age such as "2 minutes ago". Terminal commands use your
 desktop's local timezone, for example `Sep 29, 2026 at 9:09 AM EDT`.
 
-Local commands: `asset-alerts run`, `prices`, `status`, `doctor`, `briefing`, and
-`backup`. Local `status` reads saved state; it does not prove that a bot process
-is currently alive. Local `prices` fetches quotes for inspection without changing
-rules or saved state. Local `briefing` previews saved data without fetching prices
-or sending a Discord message.
+Local commands: `asset-alerts run`, `prices`, `status`, `doctor`, `briefing`, `chart`,
+`alerts`, `backup`, and `compact`. Local `status` reads saved state; it does not prove
+that a bot process is currently alive. Local `prices` fetches quotes for inspection without
+changing rules or saved state. Local `briefing` and `chart` read saved data without fetching
+prices or sending Discord messages. Local `compact` strips redundant 5-minute history arrays
+from already-sent briefing rows and runs SQLite `VACUUM` to reclaim disk space.
 
 ## Daily market briefing
 
@@ -127,8 +137,14 @@ uv run asset-alerts briefing
 uv run asset-alerts briefing --chart data/briefing-preview.png
 ```
 
-The chart path must be new; existing files are never overwritten. Standalone
-`/chart` commands and charts on triggered alerts remain future work.
+The chart path must be new; existing files are never overwritten. Render standalone charts
+locally with:
+
+```bash
+uv run asset-alerts chart --asset gold --period 30d --output data/gold-30d.png
+uv run asset-alerts chart --asset compare --period all --output data/compare.png
+uv run asset-alerts chart --asset gold-silver --period 30d --output data/ratio.png
+```
 
 ## History and backups
 
@@ -149,13 +165,29 @@ Create a consistent, verified backup while the bot runs:
 
 ```bash
 uv run asset-alerts backup --output data/backups/alerts-2026-10-03.sqlite3
+uv run asset-alerts backup --rotate
 ```
 
 This uses SQLite's backup API to write one standalone database containing rules,
 history, health, alerts, and queued briefings. It verifies integrity and refuses
 to overwrite an existing destination. It excludes `.env` and the Discord token.
-Backups are manual; automatic scheduling, rotation, and off-machine copies are
-not implemented.
+Omitting `--output` writes a timestamped file into `BACKUP_DIR`.
+
+To enable automatic daily rotating backups inside the running bot, add to `.env`
+and restart:
+
+```dotenv
+BACKUP_ENABLED=true
+BACKUP_DIR=data/backups
+BACKUP_KEEP=14
+```
+
+Rotation only manages files matching `auto-alerts-*.sqlite3`; manual backups are
+never deleted. Off-machine copies remain manual.
+
+Delivered briefings automatically strip their duplicate 7-day point arrays after
+sending while preserving all prices, changes, and summary text. To reclaim space
+from briefings sent by earlier versions, run `uv run asset-alerts compact`.
 
 To restore, stop every bot instance using the destination database, preserve its
 existing database and companion files separately, and place the snapshot at the
@@ -171,8 +203,10 @@ for a machine-to-machine transfer and custom database paths.
 - Thresholds include equality. A below-$3,000 rule triggers at $3,000 or lower.
 - If the target is already met when a rule is added or resumed, the next fresh
   qualifying quote triggers it. There is no requirement to observe a crossing first.
-- Each rule fires once. Add a new rule to alert again. Recurring and percentage-change
-  rules are future work.
+- Price alerts are one-time by default; pass `repeat:true` and an optional `cooldown_hours`
+  to keep an alert active after firing. Percentage-move alerts (`/alert move`) watch for
+  `1h`, `24h`, or `7d` moves using observed local history and default to recurring with a
+  24-hour cooldown. Alerts never queue a second pending notification while one is unsent.
 - Prices use `Decimal`. Quotes older than 15 minutes, more than one minute into the
   future, or older than the last accepted quote cannot trigger alerts. A stale
   metals quote during a market closure is expected and is reported in `/status`.
@@ -342,19 +376,20 @@ Layout:
 
 ```text
 src/asset_alerts/
-  bot.py         Discord commands and background scheduling
-  briefing.py    Price comparisons and durable briefing snapshots
-  charts.py      Local PNG charts from briefing snapshots
-  cli.py         Terminal entry point and single-process lock
+  backups.py     Rotating, integrity-verified SQLite backups
+  bot.py         Discord commands, autocomplete, and background scheduling
+  briefing.py    Market snapshots, ratios, chart data, and durable briefings
+  charts.py      Local PNG charts for briefings, /chart, and triggered alerts
+  cli.py         Terminal entry point, maintenance utilities, and process lock
   config.py      Environment settings
   daily.py       Timezone-aware daily schedule and delivery retries
-  formatting.py  Local dates and Discord timestamps
-  models.py      Assets, decimals, timestamps, and threshold comparisons
+  formatting.py  Local dates, money/percent helpers, and Discord timestamps
+  models.py      Assets, decimals, timestamps, user input parsing, and rules
   provider.py    Price API transport and response validation
-  storage.py     SQLite history, rules, queues, health, and verified backups
+  storage.py     SQLite v2 schema, history, rules, queues, health, and backups
   monitor.py     Price checks and notification retries
 tests/           Offline behavior tests
-deploy/          Example systemd user service
+deploy/          Example systemd user service and Windows WSL startup script
 docs/            Discord setup and the history/charting/migration plan
 ```
 

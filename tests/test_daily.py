@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from asset_alerts.daily import DailyBriefing, scheduled_for
+from asset_alerts.daily import DailyBriefing, next_scheduled_after, scheduled_for
 from asset_alerts.storage import Store
 
 DUE = datetime(2026, 10, 3, 12, tzinfo=UTC)
@@ -39,6 +39,22 @@ class ScheduleTests(unittest.TestCase):
             datetime(2026, 11, 1, 5, 30, tzinfo=UTC),
         )
 
+    def test_next_scheduled_after_rolls_to_next_day_and_handles_dst(self):
+        # Before 8 AM EST (13:00 UTC) on Mar 7 -> same day 13:00 UTC
+        self.assertEqual(
+            next_scheduled_after(
+                datetime(2026, 3, 7, 12, 59, tzinfo=UTC), "08:00", "America/New_York"
+            ),
+            datetime(2026, 3, 7, 13, 0, tzinfo=UTC),
+        )
+        # At 8 AM EST on Mar 7 -> rolls to Mar 8 8 AM EDT (12:00 UTC after spring-forward)
+        self.assertEqual(
+            next_scheduled_after(
+                datetime(2026, 3, 7, 13, 0, tzinfo=UTC), "08:00", "America/New_York"
+            ),
+            datetime(2026, 3, 8, 12, 0, tzinfo=UTC),
+        )
+
 
 class DailyBriefingTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -63,9 +79,7 @@ class DailyBriefingTests(unittest.IsolatedAsyncioTestCase):
             max_quote_age_seconds=900,
             poll_seconds=300,
         )
-        return DailyBriefing(
-            self.store, settings, self.refresh, self.send, clock=lambda: now
-        )
+        return DailyBriefing(self.store, settings, self.refresh, self.send, clock=lambda: now)
 
     def restart(self):
         self.store.close()
@@ -173,14 +187,10 @@ class DailyBriefingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_repeated_daylight_saving_hour_does_not_send_twice(self):
         first_occurrence = datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
-        await self.scheduler(
-            first_occurrence - timedelta(minutes=1), time_text="01:30"
-        ).tick()
+        await self.scheduler(first_occurrence - timedelta(minutes=1), time_text="01:30").tick()
         await self.scheduler(first_occurrence, time_text="01:30").tick()
         self.restart()
-        await self.scheduler(
-            first_occurrence + timedelta(hours=1), time_text="01:30"
-        ).tick()
+        await self.scheduler(first_occurrence + timedelta(hours=1), time_text="01:30").tick()
         self.send.assert_awaited_once()
         self.assertEqual(len(self.rows()), 1)
         self.assertEqual(self.rows()[0]["local_date"], "2026-11-01")

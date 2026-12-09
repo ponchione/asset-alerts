@@ -11,7 +11,17 @@ from unittest.mock import AsyncMock, patch
 
 from asset_alerts.cli import instance_lock, main
 from asset_alerts.config import Settings
-from asset_alerts.models import Asset, Direction, Quote, matches, positive_price
+from asset_alerts.models import (
+    Asset,
+    Direction,
+    MoveDirection,
+    MoveWindow,
+    Quote,
+    matches,
+    parse_user_percent,
+    parse_user_price,
+    positive_price,
+)
 from asset_alerts.monitor import Monitor, alert_message
 from asset_alerts.provider import GoldAPI, QuoteError, parse_quote
 from asset_alerts.storage import Store
@@ -35,6 +45,19 @@ class PriceTests(unittest.TestCase):
         for value in ("NaN", "sNaN", "Infinity", "-Infinity", "0", "-1", "oops", True, "1e99"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 positive_price(value)
+
+    def test_user_price_and_percent_input_parsing(self):
+        self.assertEqual(parse_user_price("$3,000.50"), Decimal("3000.50"))
+        self.assertEqual(parse_user_price(" 45,000 "), Decimal("45000"))
+        self.assertEqual(parse_user_price("45.25"), Decimal("45.25"))
+        for bad in ("$3,0", "3,,000", "-100", "0", "abc", "$", "1,23.45"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_user_price(bad)
+        self.assertEqual(parse_user_percent("5%"), Decimal("5"))
+        self.assertEqual(parse_user_percent(" 2.5 % "), Decimal("2.5"))
+        for bad in ("0", "-5", "1001", "5%%", "abc"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_user_percent(bad)
 
     def test_json_quote_preserves_precision(self):
         result = parse_quote(
@@ -180,6 +203,93 @@ class StoreTests(unittest.TestCase):
         self.assertIn(f"<t:{int(NOW.timestamp())}:f>", message)
         self.assertIn("Alert #1", message)
 
+    def test_recurring_price_alert_respects_pending_and_cooldown_and_lists_once(self):
+        alert_id = self.store.add(
+            Asset.GOLD,
+            Direction.BELOW,
+            Decimal("3000"),
+            repeat=True,
+            cooldown_seconds=3600,
+            note="buy dip",
+        )
+        self.store.record_and_evaluate(quote(price="2950", when=NOW), NOW, 900)
+        self.assertEqual(len(self.store.pending()), 1)
+        self.assertEqual(self.store.alerts()[0]["state"], "active")
+        self.assertIn("Note: buy dip", alert_message(self.store.pending()[0], 42))
+        self.assertIn("recurring", alert_message(self.store.pending()[0], 42))
+
+        # Still pending after 2 hours -> must NOT queue a second delivery.
+        t2 = NOW + timedelta(hours=2)
+        self.store.record_and_evaluate(quote(price="2940", when=t2), t2, 900)
+        self.assertEqual(len(self.store.pending()), 1)
+
+        # Deliver the first notification; after 3h (> 1h cooldown) it triggers again.
+        self.store.delivered(self.store.pending()[0]["id"], 101)
+        t4 = NOW + timedelta(hours=3)
+        self.store.record_and_evaluate(quote(price="2930", when=t4), t4, 900)
+        self.assertEqual(len(self.store.pending()), 1)
+        # Immediately after delivery at t4, within 1h cooldown -> skipped.
+        self.store.delivered(self.store.pending()[0]["id"], 102)
+        t5 = t4 + timedelta(minutes=30)
+        self.store.record_and_evaluate(quote(price="2920", when=t5), t5, 900)
+        self.assertEqual(self.store.pending(), [])
+        # Even with 2 past deliveries, /alert list returns one row for the alert.
+        self.assertEqual(len(self.store.alerts()), 1)
+        self.assertEqual(self.store.alerts()[0]["id"], alert_id)
+
+    def test_percentage_move_alert_triggers_from_observed_baseline_and_formats_message(self):
+        t0 = NOW - timedelta(hours=24, minutes=5)
+        self.store.record_and_evaluate(quote(Asset.BITCOIN, "50000", t0), t0, 900)
+        self.store.add_move(
+            Asset.BITCOIN,
+            MoveDirection.DOWN,
+            Decimal("5"),
+            MoveWindow.H24,
+            repeat=True,
+            cooldown_seconds=86400,
+            note="crash watch",
+        )
+        # -4% does not trigger
+        t1 = NOW - timedelta(minutes=5)
+        self.store.record_and_evaluate(quote(Asset.BITCOIN, "48000", t1), t1, 900)
+        self.assertEqual(self.store.pending(), [])
+
+        # -6% triggers
+        self.store.record_and_evaluate(quote(Asset.BITCOIN, "47000", NOW), NOW, 900)
+        pending = self.store.pending()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["baseline_price"], "50000")
+        self.assertEqual(Decimal(pending[0]["change_percent"]), Decimal("-6"))
+        msg = alert_message(pending[0], 42)
+        self.assertIn("Bitcoin moved -6.00% in 24h", msg)
+        self.assertIn("$50,000.00", msg)
+        self.assertIn("Note: crash watch", msg)
+
+    def test_edit_filter_and_clear_triggered_alerts(self):
+        a1 = self.store.add(Asset.GOLD, Direction.BELOW, Decimal("3000"), note="old")
+        a2 = self.store.add(Asset.SILVER, Direction.ABOVE, Decimal("50"))
+        self.assertTrue(self.store.edit(a1, threshold=Decimal("2950"), note="updated", repeat=True))
+        row = self.store.get_alert(a1)
+        self.assertEqual(Decimal(row["threshold"]), Decimal("2950"))
+        self.assertEqual(row["note"], "updated")
+        self.assertEqual(row["repeat"], 1)
+        self.assertEqual(row["cooldown_seconds"], 3600)
+
+        self.assertTrue(self.store.edit(a1, clear_note=True))
+        self.assertIsNone(self.store.get_alert(a1)["note"])
+
+        # Trigger a2 (one-time)
+        self.store.record_and_evaluate(quote(Asset.SILVER, "55", NOW), NOW, 900)
+        # While delivery is pending, clear_triggered must NOT clear a2.
+        self.assertEqual(self.store.clear_triggered(), 0)
+        self.assertEqual(self.store.alert_count(state="triggered"), 1)
+        self.assertEqual(self.store.alert_count(asset=Asset.GOLD), 1)
+        # Once delivered, clear_triggered removes a2 and leaves a1 active.
+        self.store.delivered(self.store.pending()[0]["id"], 555)
+        self.assertEqual(self.store.clear_triggered(), 1)
+        self.assertEqual(self.store.alert_count(), 1)
+        self.assertFalse(self.store.edit(a2, threshold=Decimal("60")))
+
 
 class MonitorTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -317,6 +427,44 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(result, 2)
             self.assertFalse(output.exists())
             self.assertIn("no backup was created", message.getvalue())
+
+    def test_backup_configuration_validation_and_cli_utilities(self):
+        for key, value in (("BACKUP_ENABLED", "yes"), ("BACKUP_KEEP", "0"), ("BACKUP_KEEP", "x")):
+            with self.subTest(key=key, value=value):
+                with patch.dict("os.environ", {key: value}, clear=True):
+                    with self.assertRaises(ValueError):
+                        Settings.from_env()
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "alerts.sqlite3"
+            backup_dir = Path(directory) / "backups"
+            store = Store(db_path)
+            try:
+                store.add(Asset.GOLD, Direction.BELOW, Decimal("3000"), note="dip")
+                store.record_and_evaluate(quote(Asset.GOLD, "3100", NOW), NOW, 900)
+            finally:
+                store.close()
+            env = {
+                "DATABASE_PATH": str(db_path),
+                "BACKUP_DIR": str(backup_dir),
+                "BACKUP_KEEP": "2",
+            }
+            with patch.dict("os.environ", env, clear=True):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(
+                        main(["--env-file", "/nonexistent", "alerts", "--state", "active"]), 0
+                    )
+                self.assertIn("#1 gold below $3,000.00", out.getvalue())
+
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(main(["--env-file", "/nonexistent", "backup", "--rotate"]), 0)
+                self.assertIn("Backup verified:", out.getvalue())
+
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(main(["--env-file", "/nonexistent", "compact"]), 0)
+                self.assertIn("Database size:", out.getvalue())
 
 
 if __name__ == "__main__":

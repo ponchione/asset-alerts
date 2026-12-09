@@ -6,9 +6,20 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from asset_alerts.briefing import briefing_text, build_briefing
-from asset_alerts.charts import _segments, render_briefing_chart
-from asset_alerts.models import Asset, Direction, Quote
+from asset_alerts.briefing import (
+    briefing_text,
+    build_briefing,
+    build_chart_data,
+    build_market_snapshot,
+    chart_caption,
+)
+from asset_alerts.charts import (
+    _segments,
+    render_alert_chart,
+    render_briefing_chart,
+    render_chart,
+)
+from asset_alerts.models import Asset, ChartPeriod, ChartTarget, Direction, Quote
 from asset_alerts.storage import Store
 
 NOW = datetime(2026, 10, 3, 12, tzinfo=UTC)
@@ -170,9 +181,101 @@ class BriefingTests(unittest.TestCase):
         self.record("3000")
         self.record("30", asset=Asset.SILVER)
         self.store.add(Asset.GOLD, Direction.ABOVE, Decimal("3200"))
+        self.store.add(Asset.GOLD, Direction.ABOVE, Decimal("9000"))  # off-scale alert
         data = render_briefing_chart(self.snapshot())
         self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertGreater(len(data), 10000)
+
+    def test_briefing_includes_30d_change_7d_range_and_asset_ratios(self):
+        self.record("3000", NOW - timedelta(days=30, minutes=5), asset=Asset.GOLD)
+        self.record("3500", NOW - timedelta(days=7, minutes=5), asset=Asset.GOLD)
+        self.record("3600", NOW - timedelta(days=1, minutes=5), asset=Asset.GOLD)
+        self.record("3780", NOW, asset=Asset.GOLD)
+        self.record("40", NOW - timedelta(days=7, minutes=5), asset=Asset.SILVER)
+        self.record("45", NOW, asset=Asset.SILVER)
+        self.record("50000", NOW - timedelta(days=7, minutes=5), asset=Asset.BITCOIN)
+        self.record("56700", NOW, asset=Asset.BITCOIN)
+
+        payload = self.snapshot()
+        gold = payload["assets"][0]
+        self.assertEqual(Decimal(gold["changes"]["30d"]["percent"]), Decimal("26"))
+        self.assertEqual(gold["high_7d"], "3780")
+        self.assertEqual(gold["low_7d"], "3600")
+        self.assertEqual(Decimal(payload["ratios"]["gold_silver"]["value"]), Decimal("84"))
+        self.assertEqual(Decimal(payload["ratios"]["btc_gold"]["value"]), Decimal("15"))
+        text = briefing_text(payload)
+        self.assertIn("30d: +26.00%", text)
+        self.assertIn("Gold/Silver: 84.00x", text)
+        self.assertIn("BTC/Gold: 15.00 oz", text)
+
+        market = build_market_snapshot(self.store, NOW, 900)
+        self.assertEqual(Decimal(market["ratios"]["gold_silver"]["value"]), Decimal("84"))
+
+    def test_chart_data_builders_and_captions_for_asset_compare_and_ratio(self):
+        for offset, g, s, b in (
+            (timedelta(days=5), "3500", "40", "60000"),
+            (timedelta(days=2), "3700", "44", "55000"),
+            (timedelta(0), "3850", "45", "54000"),
+        ):
+            when = NOW - offset
+            self.record(g, when, asset=Asset.GOLD)
+            self.record(s, when, asset=Asset.SILVER)
+            self.record(b, when, asset=Asset.BITCOIN)
+
+        gold_data = build_chart_data(
+            self.store, ChartTarget.GOLD, ChartPeriod.D7, NOW, 900, "America/New_York"
+        )
+        self.assertEqual(gold_data["point_count"], 3)
+        self.assertEqual(Decimal(gold_data["change_percent"]), Decimal("10"))
+        self.assertIn("+10.00%", chart_caption(gold_data))
+
+        cmp_data = build_chart_data(
+            self.store, ChartTarget.COMPARE, ChartPeriod.ALL, NOW, 900, "America/New_York"
+        )
+        self.assertTrue(cmp_data["has_chartable_data"])
+        self.assertIn("Gold", chart_caption(cmp_data))
+
+        ratio_data = build_chart_data(
+            self.store, ChartTarget.GOLD_SILVER, ChartPeriod.D30, NOW, 900, "America/New_York"
+        )
+        self.assertEqual(ratio_data["point_count"], 3)
+        self.assertIn("Gold / Silver Ratio", chart_caption(ratio_data))
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib is optional offline")
+    def test_standalone_and_alert_png_charts_render_cleanly(self):
+        for offset, g, s, b in (
+            (timedelta(hours=12), "3500", "40", "60000"),
+            (timedelta(hours=6), "3650", "42", "58000"),
+            (timedelta(0), "3700", "44", "56000"),
+        ):
+            when = NOW - offset
+            self.record(g, when, asset=Asset.GOLD)
+            self.record(s, when, asset=Asset.SILVER)
+            self.record(b, when, asset=Asset.BITCOIN)
+        self.store.add(Asset.GOLD, Direction.BELOW, Decimal("3600"), note="buy")
+        self.store.add(Asset.GOLD, Direction.ABOVE, Decimal("9000"), note="far")
+
+        for target in (ChartTarget.GOLD, ChartTarget.COMPARE, ChartTarget.GOLD_SILVER):
+            data = build_chart_data(
+                self.store, target, ChartPeriod.H24, NOW, 900, "America/New_York"
+            )
+            png = render_chart(data)
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertGreater(len(png), 5000)
+
+        points = self.store.history(Asset.GOLD, NOW - timedelta(hours=24), NOW)
+        alert_png = render_alert_chart(
+            Asset.GOLD,
+            Decimal("3700"),
+            Decimal("3680"),
+            "above",
+            points,
+            timezone_name="America/New_York",
+            gap_seconds=900,
+            title_detail="Target: above $3,680.00",
+        )
+        self.assertTrue(alert_png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(alert_png), 5000)
 
 
 if __name__ == "__main__":

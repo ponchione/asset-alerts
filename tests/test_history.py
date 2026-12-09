@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 from asset_alerts.models import Asset, Direction, Quote
 from asset_alerts.monitor import Monitor
-from asset_alerts.storage import SCHEMA, Store
+from asset_alerts.storage import HISTORY_SCHEMA, SCHEMA, SCHEMA_VERSION, Store
 
 NOW = datetime(2026, 10, 3, 12, tzinfo=UTC)
 
@@ -150,7 +150,9 @@ class MigrationTests(unittest.TestCase):
         for _ in range(2):
             store = Store(self.path)
             try:
-                self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 1)
+                self.assertEqual(
+                    store.db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+                )
                 self.assertEqual(store.latest(Asset.GOLD).price, Decimal("2999.123456789"))
                 self.assertEqual(store.history_bounds(Asset.GOLD), (None, None, 0))
                 self.assertEqual(store.alerts()[0]["id"], 42)
@@ -181,6 +183,32 @@ class MigrationTests(unittest.TestCase):
             Store(self.path)
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 999)
+
+    def test_v1_to_v2_migration_preserves_history_briefings_and_pending_deliveries(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executescript(HISTORY_SCHEMA + "\nPRAGMA user_version=1;")
+            db.execute(
+                """INSERT INTO quote_history(asset, price, updated_at, collected_at, source)
+                   VALUES ('gold', '3000', ?, ?, 'gold-api.com')""",
+                (NOW.isoformat(timespec="microseconds"), NOW.isoformat(timespec="microseconds")),
+            )
+            db.execute(
+                """INSERT INTO briefings(local_date, scheduled_at, created_at, payload, status)
+                   VALUES ('2026-10-03', ?, ?, '{"version":1}', 'pending')""",
+                (NOW.isoformat(timespec="microseconds"), NOW.isoformat(timespec="microseconds")),
+            )
+        store = Store(self.path)
+        try:
+            self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            self.assertEqual(store.history_bounds(Asset.GOLD)[2], 1)
+            pending = store.pending()
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["alert_id"], 42)
+            self.assertEqual(pending[0]["rule_type"], "price")
+            self.assertEqual(pending[0]["attempts"], 2)
+            self.assertEqual(len(store.pending_briefings()), 1)
+        finally:
+            store.close()
 
 
 class BriefingOutboxTests(unittest.TestCase):
@@ -231,6 +259,46 @@ class BriefingOutboxTests(unittest.TestCase):
         self.store.close()
         self.store = Store(self.path)
         self.assertEqual(self.store.briefing_started_at(NOW + timedelta(days=3)), NOW)
+
+    def test_briefing_delivery_and_compaction_strip_only_sent_history_points(self):
+        import json
+
+        from asset_alerts.briefing import briefing_text, build_briefing
+
+        self.store.record_and_evaluate(Quote(Asset.GOLD, Decimal("3100"), NOW), NOW, 900)
+        payload = build_briefing(self.store, NOW, 900, "America/New_York")
+        raw = json.dumps(payload)
+        expected_text = briefing_text(payload)
+        self.store.queue_briefing("2026-10-03", NOW, raw, NOW)
+        self.store.queue_briefing("2026-10-04", NOW + timedelta(days=1), raw, NOW)
+
+        self.store.briefing_delivered("2026-10-03", 999, NOW)
+        sent_row = self.store.db.execute(
+            "SELECT payload FROM briefings WHERE local_date='2026-10-03'"
+        ).fetchone()
+        sent_payload = json.loads(sent_row["payload"])
+        self.assertTrue(sent_payload["history_compacted"])
+        self.assertEqual(sent_payload["assets"][0]["history"], [])
+        self.assertEqual(briefing_text(sent_payload), expected_text)
+
+        # Pending briefing keeps full history intact for chart rendering on retry.
+        pending_payload = json.loads(self.store.pending_briefings()[0]["payload"])
+        self.assertEqual(len(pending_payload["assets"][0]["history"]), 1)
+
+        # Manually seed an uncompacted legacy sent row and verify compact_sent_briefings().
+        with self.store.db:
+            self.store.db.execute(
+                """INSERT INTO briefings(local_date, scheduled_at, created_at, payload, status)
+                   VALUES ('2026-10-02', ?, ?, ?, 'sent')""",
+                (NOW.isoformat(), NOW.isoformat(), raw),
+            )
+        rows, saved = self.store.compact_sent_briefings()
+        self.assertEqual(rows, 1)
+        self.assertGreater(saved, 0)
+        # Pending row is still untouched.
+        self.assertEqual(
+            len(json.loads(self.store.pending_briefings()[0]["payload"])["assets"][0]["history"]), 1
+        )
 
 
 class BackupTests(unittest.TestCase):
